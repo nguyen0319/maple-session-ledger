@@ -11,9 +11,10 @@ internal static class Data
     internal static readonly string Root =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MapleSessionLedger");
     internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
-    internal static readonly string[] Fields = { "Map",       "Level",      "EXP",           "EXP %",
-                                                 "Mesos",     "HP potions", "MP potions",    "Quest stage",
-                                                 "Shop item", "Shop price", "Inventory item" };
+    internal static readonly string[] Fields = { "Map",        "Level",          "EXP",
+                                                 "EXP %",      "Mesos",          "HP potions",
+                                                 "MP potions", "Quest stage",    "Shop item",
+                                                 "Shop price", "Inventory item", "Monster scan area" };
     internal static void Append(string path, object row)
     {
         File.AppendAllText(path, Json.Serialize(row) + Environment.NewLine, new System.Text.UTF8Encoding(false));

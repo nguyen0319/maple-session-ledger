@@ -75,17 +75,19 @@ internal class Profile
 {
     public int width, height;
     public Dictionary<string, int[]> regions = new Dictionary<string, int[]>();
+    public List<string> monsterNames = new List<string>();
 }
 internal sealed class Ledger : Form
 {
     ComboBox windows = new ComboBox(), fields = new ComboBox();
     Label status = new Label(), totals = new Label();
     ListView visits = new ListView(), quests = new ListView(), readings = new ListView(), history = new ListView(),
-             shops = new ListView();
+             shops = new ListView(), monsters = new ListView();
     FlowLayoutPanel actions = new FlowLayoutPanel();
     Timer timer = new Timer();
     Dictionary<string, Metric> metrics = new Dictionary<string, Metric>();
     TextBox itemSearch = new TextBox(), priceLimit = new TextBox();
+    TextBox monsterNames = new TextBox();
     Label priceSummary = new Label();
     Profile profile = new Profile();
     GameWindow target;
@@ -98,7 +100,8 @@ internal sealed class Ledger : Form
     Stopwatch watch = Stopwatch.StartNew();
     readonly string settings = Path.Combine(Data.Root, "regions.json"),
                     shopFile = Path.Combine(Data.Root, "shops.jsonl");
-    Button start, stop, select, refresh, remove, scan, inspect;
+    Button start, stop, select, refresh, remove, scan, inspect, findGame;
+    Button monsterSelect, monsterSave;
     public Ledger()
     {
         Directory.CreateDirectory(Data.Root);
@@ -118,6 +121,7 @@ internal sealed class Ledger : Form
         windows.Width = 340;
         windows.DropDownStyle = ComboBoxStyle.DropDownList;
         source.Controls.Add(windows);
+        findGame = Btn(source, "Find MapleStory", FindGame);
         refresh = Btn(source, "Refresh", Reload);
         var calibration = Row();
         layout.Controls.Add(calibration);
@@ -155,6 +159,35 @@ internal sealed class Ledger : Form
                new[] { "Map", "Started (UTC)", "Minutes", "EXP gained", "EXP / hour", "Peak EXP / min", "Net mesos",
                        "HP pots", "MP pots" });
         AddTab(tabs, "Quest timeline", quests, new[] { "Stage (OCR)", "Map", "First seen (UTC)" });
+        var monsterTab = new TabPage("Visible monsters");
+        tabs.TabPages.Add(monsterTab);
+        var monsterLayout =
+            new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, Padding = new Padding(8) };
+        monsterLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        monsterLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        monsterLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        monsterTab.Controls.Add(monsterLayout);
+        var monsterHelp =
+            new Label { AutoSize = true,
+                        Text = "Enter monster names, one per line. Select a scan area covering the map view and " +
+                               "monster nameplates. Matching visible nameplates are counted locally." };
+        monsterHelp.MaximumSize = new Size(850, 0);
+        monsterLayout.Controls.Add(monsterHelp);
+        var monsterControls = Row();
+        monsterLayout.Controls.Add(monsterControls);
+        monsterNames.Multiline = true;
+        monsterNames.ScrollBars = ScrollBars.Vertical;
+        monsterNames.Width = 280;
+        monsterNames.Height = 58;
+        monsterControls.Controls.Add(monsterNames);
+        monsterSelect = Btn(monsterControls, "Select scan area", () => SelectRegion("Monster scan area"));
+        monsterSave = Btn(monsterControls, "Save monster list", SaveMonsterNames);
+        monsters.Dock = DockStyle.Fill;
+        monsters.View = View.Details;
+        monsters.FullRowSelect = true;
+        foreach (string column in new[] { "Monster", "Visible now", "Last seen (UTC)", "Last position (pixels)" })
+            monsters.Columns.Add(column, column == "Monster" ? 220 : 180);
+        monsterLayout.Controls.Add(monsters);
         AddTab(tabs, "Sessions", history,
                new[] { "Session file", "Tracked minutes", "EXP gained", "EXP / hour", "Net mesos", "HP pots used",
                        "MP pots used" });
@@ -188,6 +221,9 @@ internal sealed class Ledger : Form
             Warn("Saved regions could not be loaded. Select them again.");
         }
         engine = OcrEngine.TryCreateFromUserProfileLanguages();
+        if (profile.monsterNames == null)
+            profile.monsterNames = new List<string>();
+        monsterNames.Text = string.Join(Environment.NewLine, profile.monsterNames);
         Reload();
         ShowRegions();
         LoadHistory();
@@ -195,7 +231,7 @@ internal sealed class Ledger : Form
             status.Text = "Install a Windows OCR language in Settings before tracking.";
         else
             status.Text = "Choose your game window, then select a text region for each field you want to track.";
-        timer.Interval = 1500;
+        timer.Interval = 1200;
         timer.Tick += async (s, e) => await Tick();
         FormClosing += (s, e) =>
         {
@@ -247,11 +283,42 @@ internal sealed class Ledger : Form
     }
     void Reload()
     {
+        var previousWindow = windows.SelectedItem as GameWindow;
+        IntPtr previous = previousWindow == null ? IntPtr.Zero : previousWindow.Handle;
         windows.Items.Clear();
         foreach (var w in global::Capture.Windows())
             windows.Items.Add(w);
-        if (windows.Items.Count > 0)
-            windows.SelectedIndex = 0;
+        int selection = Enumerable.Range(0, windows.Items.Count)
+                            .Where(i => ((GameWindow)windows.Items[i]).Handle == previous)
+                            .DefaultIfEmpty(-1)
+                            .First();
+        if (selection < 0)
+        {
+            var game = global::Capture.FindMapleStory(
+                Enumerable.Range(0, windows.Items.Count).Select(i => (GameWindow)windows.Items[i]).ToList());
+            if (game != null)
+                selection = Enumerable.Range(0, windows.Items.Count)
+                                .Where(i => ((GameWindow)windows.Items[i]).Handle == game.Handle)
+                                .DefaultIfEmpty(-1)
+                                .First();
+        }
+        if (selection < 0 && windows.Items.Count > 0)
+            selection = 0;
+        if (selection >= 0)
+            windows.SelectedIndex = selection;
+    }
+    void FindGame()
+    {
+        Reload();
+        var game = global::Capture.FindMapleStory(
+            Enumerable.Range(0, windows.Items.Count).Select(i => (GameWindow)windows.Items[i]).ToList());
+        if (game == null)
+        {
+            status.Text = "No MapleStory window was detected. Refresh, then choose it from the window list.";
+            return;
+        }
+        windows.SelectedItem = game;
+        status.Text = "Selected " + game.Title + ".";
     }
     GameWindow Selected()
     {
@@ -271,7 +338,11 @@ internal sealed class Ledger : Form
     }
     void SelectRegion()
     {
-        using (var f = global::Capture.Frame(Selected())) using (var p = new RegionPicker(f, Field))
+        SelectRegion(Field);
+    }
+    void SelectRegion(string field)
+    {
+        using (var f = global::Capture.Frame(Selected())) using (var p = new RegionPicker(f, field))
         {
             if (p.ShowDialog() != DialogResult.OK)
                 return;
@@ -285,10 +356,65 @@ internal sealed class Ledger : Form
             profile.width = f.Width;
             profile.height = f.Height;
             var r = p.Selection;
-            profile.regions[Field] = new[] { r.X, r.Y, r.Width, r.Height };
+            profile.regions[field] = new[] { r.X, r.Y, r.Width, r.Height };
             SaveProfile();
             ShowRegions();
         }
+    }
+    List<string> ParsedMonsterNames()
+    {
+        return monsterNames.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(name => name.Trim())
+            .Where(name => name.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+    void SaveMonsterNames()
+    {
+        profile.monsterNames = ParsedMonsterNames();
+        SaveProfile();
+        status.Text = profile.monsterNames.Count + " monster name(s) saved on this PC.";
+    }
+    static string NormalizeLabel(string text)
+    {
+        return new string((text ?? "").Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+    }
+    async Task<List<object>> ReadMonsterSightings(Bitmap frame)
+    {
+        if (profile.monsterNames == null || profile.monsterNames.Count == 0 ||
+            !profile.regions.ContainsKey("Monster scan area"))
+            return new List<object>();
+        var area = profile.regions["Monster scan area"];
+        var lines = await global::Capture.ReadWords(frame, new Rectangle(area[0], area[1], area[2], area[3]), engine);
+        var sightings = new List<object>();
+        foreach (var name in profile.monsterNames)
+        {
+            string wanted = NormalizeLabel(name);
+            var matches = lines.Where(line => NormalizeLabel(line.Text).Contains(wanted)).ToList();
+            foreach (var match in matches)
+                sightings.Add(new { name, x = match.Bounds.X + match.Bounds.Width / 2,
+                                    y = match.Bounds.Y + match.Bounds.Height / 2, text = match.Text });
+            int count = matches.Count;
+            var mostRecent = matches.OrderByDescending(line => line.Bounds.Bottom).FirstOrDefault();
+            string position = mostRecent == null ? "" : mostRecent.Bounds.X + ", " + mostRecent.Bounds.Y;
+            string utc = count == 0 ? "" : DateTime.UtcNow.ToString("o");
+            var existing = monsters.Items.Cast<ListViewItem>().FirstOrDefault(item => item.Text == name);
+            if (existing == null)
+            {
+                existing = new ListViewItem(new[] { name, count.ToString(), utc, position });
+                monsters.Items.Add(existing);
+            }
+            else
+            {
+                existing.SubItems[1].Text = count.ToString();
+                if (count > 0)
+                {
+                    existing.SubItems[2].Text = utc;
+                    existing.SubItems[3].Text = position;
+                }
+            }
+        }
+        return sightings;
     }
     void ShowRegions()
     {
@@ -298,8 +424,9 @@ internal sealed class Ledger : Form
     }
     void EnabledState()
     {
-        windows.Enabled = refresh.Enabled = remove.Enabled = select.Enabled = start.Enabled = scan.Enabled =
-            inspect.Enabled = !running && !busy;
+        windows.Enabled = refresh.Enabled = findGame.Enabled = remove.Enabled = select.Enabled = start.Enabled =
+            scan.Enabled = inspect.Enabled = monsterSelect.Enabled = monsterSave.Enabled = !running && !busy;
+        monsterNames.Enabled = !running && !busy;
         stop.Enabled = running;
     }
     void Start()
@@ -310,11 +437,15 @@ internal sealed class Ledger : Form
             throw new Exception("A Windows OCR language is required.");
         if (!profile.regions.Keys.Any(k => !k.StartsWith("Shop") && k != "Inventory item"))
             throw new Exception("Select at least one training text region first.");
+        profile.monsterNames = ParsedMonsterNames();
+        if (profile.monsterNames.Count > 0 && !profile.regions.ContainsKey("Monster scan area"))
+            throw new Exception("Select a monster scan area before tracking monster names.");
+        SaveProfile();
         target = Selected();
         file = Path.Combine(Data.Root, "session-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" +
                                            Guid.NewGuid().ToString("N").Substring(0, 8) + ".jsonl");
-        Data.Append(file,
-                    new { type = "start", utc = DateTime.UtcNow.ToString("o"), schema = 1, regions = profile.regions });
+        Data.Append(file, new { type = "start", utc = DateTime.UtcNow.ToString("o"), schema = 2,
+                                regions = profile.regions, monsterNames = profile.monsterNames });
         metrics.Clear();
         foreach (string k in new[] { "EXP", "EXP %", "Mesos", "HP potions", "MP potions" })
             metrics[k] = new Metric();
@@ -373,8 +504,13 @@ internal sealed class Ledger : Form
             using (var f = global::Capture.Frame(target))
             {
                 CheckSize(f);
-                foreach (string k in profile.regions.Keys.Where(k => !k.StartsWith("Shop") && k != "Inventory item"))
+                foreach (string k in profile.regions.Keys.Where(k => !k.StartsWith("Shop") && k != "Inventory item" &&
+                                                                     k != "Monster scan area"))
                     raw[k] = await Read(f, k);
+                var sightings = await ReadMonsterSightings(f);
+                if (profile.monsterNames != null && profile.monsterNames.Count > 0)
+                    Data.Append(file,
+                                new { type = "visible_monsters", utc = DateTime.UtcNow.ToString("o"), map, sightings });
             }
             if (g != generation || !running)
                 return;
