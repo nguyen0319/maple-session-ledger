@@ -12,8 +12,9 @@ internal static class Data
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MapleSessionLedger");
     internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     internal static readonly string[] Fields = { "Map",        "Level",          "EXP",
-                                                 "EXP %",      "Mesos",          "HP potions",
-                                                 "MP potions", "Quest stage",    "Shop item",
+                                                 "EXP %",      "Mesos",          "HP",
+                                                 "MP",         "HP potions",     "MP potions",
+                                                 "Quest stage", "Loot feed",     "Shop item",
                                                  "Shop price", "Inventory item", "Monster scan area" };
     internal static void Append(string path, object row)
     {
@@ -69,6 +70,7 @@ internal class Reading
     public double seconds;
     public long percentGain;
     public long? percentNow;
-    public long expGain, mesosNet, hpUsed, mpUsed;
+    public long expGain, mesosGain, mesosSpent, mesosNet, hpUsed, mpUsed;
+    public long hpLost, hpRestored, mpSpent, mpRestored, kills, itemDrops;
     public Dictionary<string, string> raw;
 }

@@ -76,32 +76,40 @@ internal class Profile
     public int width, height;
     public Dictionary<string, int[]> regions = new Dictionary<string, int[]>();
     public List<string> monsterNames = new List<string>();
+    public string deathTemplateFolder = "";
 }
 internal sealed class Ledger : Form
 {
     ComboBox windows = new ComboBox(), fields = new ComboBox();
     Label status = new Label(), totals = new Label();
     ListView visits = new ListView(), quests = new ListView(), readings = new ListView(), history = new ListView(),
-             shops = new ListView(), monsters = new ListView();
+             shops = new ListView(), monsters = new ListView(), events = new ListView();
     FlowLayoutPanel actions = new FlowLayoutPanel();
     Timer timer = new Timer();
     Dictionary<string, Metric> metrics = new Dictionary<string, Metric>();
     TextBox itemSearch = new TextBox(), priceLimit = new TextBox();
     TextBox monsterNames = new TextBox();
-    Label priceSummary = new Label();
+    Label priceSummary = new Label(), deathFolderSummary = new Label();
     Profile profile = new Profile();
     GameWindow target;
-    bool running, busy;
+    bool running, busy, visionBusy;
     int generation;
     OcrEngine engine;
     string file, map = "", stage = "", level = "", pendingMap = "", pendingLevel = "";
     double seconds;
     long previousTick;
     Stopwatch watch = Stopwatch.StartNew();
+    long killCount, itemDropCount;
+    int nextTrackId;
+    readonly Dictionary<int, MonsterTrack> targetTracks = new Dictionary<int, MonsterTrack>();
+    Dictionary<string, int> previousLootLines = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, ResourceMetric> resources = new Dictionary<string, ResourceMetric>();
+    DeathAnimationLibrary deathLibrary;
     readonly string settings = Path.Combine(Data.Root, "regions.json"),
                     shopFile = Path.Combine(Data.Root, "shops.jsonl");
     Button start, stop, select, refresh, remove, scan, inspect, findGame;
-    Button monsterSelect, monsterSave;
+    Button monsterSelect, monsterSave, deathFolderButton, lootFeedButton;
+    Timer visionTimer = new Timer();
     public Ledger()
     {
         Directory.CreateDirectory(Data.Root);
@@ -156,8 +164,9 @@ internal sealed class Ledger : Form
         layout.Controls.Add(tabs);
         AddTab(tabs, "Current readings", readings, new[] { "Field", "Capture region (pixels)", "Latest OCR text" });
         AddTab(tabs, "Map visits", visits,
-               new[] { "Map", "Started (UTC)", "Minutes", "EXP gained", "EXP / hour", "Peak EXP / min", "Net mesos",
-                       "HP pots", "MP pots" });
+               new[] { "Map", "Started (UTC)", "Minutes", "EXP gained", "EXP / hour", "Peak EXP / min",
+                       "Mesos gained", "Mesos spent", "Net mesos", "HP pots", "MP pots", "HP lost", "HP restored",
+                       "MP spent", "MP restored", "Kills", "Item pickups" });
         AddTab(tabs, "Quest timeline", quests, new[] { "Stage (OCR)", "Map", "First seen (UTC)" });
         var monsterTab = new TabPage("Visible monsters");
         tabs.TabPages.Add(monsterTab);
@@ -188,9 +197,35 @@ internal sealed class Ledger : Form
         foreach (string column in new[] { "Monster", "Visible now", "Last seen (UTC)", "Last position (pixels)" })
             monsters.Columns.Add(column, column == "Monster" ? 220 : 180);
         monsterLayout.Controls.Add(monsters);
+        var eventTab = new TabPage("Drops & kills");
+        tabs.TabPages.Add(eventTab);
+        var eventLayout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, Padding = new Padding(8) };
+        eventLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        eventLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        eventLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        eventTab.Controls.Add(eventLayout);
+        var eventHelp = new Label
+        {
+            AutoSize = true,
+            Text = "Calibrate Loot feed to pickup messages for item and meso receipts. This does not count untouched ground sprites. For visual kills, choose a local folder of transparent PNG death frames exported from your own client files; put each mob's die frames in a subfolder named exactly like the monster."
+        };
+        eventHelp.MaximumSize = new Size(850, 0);
+        eventLayout.Controls.Add(eventHelp);
+        var eventControls = Row();
+        eventLayout.Controls.Add(eventControls);
+        lootFeedButton = Btn(eventControls, "Select loot feed", () => SelectRegion("Loot feed"));
+        deathFolderButton = Btn(eventControls, "Choose death-frame folder", ChooseDeathFolder);
+        deathFolderSummary.AutoSize = true;
+        eventControls.Controls.Add(deathFolderSummary);
+        events.Dock = DockStyle.Fill;
+        events.View = View.Details;
+        events.FullRowSelect = true;
+        foreach (string column in new[] { "Event", "Monster or item", "Map", "Time (UTC)", "Evidence" })
+            events.Columns.Add(column, column == "Evidence" ? 340 : 150);
+        eventLayout.Controls.Add(events);
         AddTab(tabs, "Sessions", history,
-               new[] { "Session file", "Tracked minutes", "EXP gained", "EXP / hour", "Net mesos", "HP pots used",
-                       "MP pots used" });
+               new[] { "Session file", "Tracked minutes", "EXP gained", "EXP / hour", "Mesos gained", "Mesos spent",
+                       "Net mesos", "HP lost", "HP pots", "MP spent", "MP pots", "Kills", "Item pickups" });
         AddTab(tabs, "Personal market", shops, new[] { "Item", "Asking price", "Observed (UTC)" });
         var market = (TabPage)shops.Parent;
         var marketLayout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1 };
@@ -227,16 +262,21 @@ internal sealed class Ledger : Form
         Reload();
         ShowRegions();
         LoadHistory();
+        ShowDeathFolder();
         if (engine == null)
             status.Text = "Install a Windows OCR language in Settings before tracking.";
         else
             status.Text = "Choose your game window, then select a text region for each field you want to track.";
         timer.Interval = 1200;
         timer.Tick += async (s, e) => await Tick();
+        visionTimer.Interval = 150;
+        visionTimer.Tick += async (s, e) => await VisionTick();
         FormClosing += (s, e) =>
         {
             if (running)
                 Stop();
+            if (deathLibrary != null)
+                deathLibrary.Dispose();
         };
     }
     string Field
@@ -373,7 +413,38 @@ internal sealed class Ledger : Form
     {
         profile.monsterNames = ParsedMonsterNames();
         SaveProfile();
+        if (!running)
+            LoadDeathLibrary();
         status.Text = profile.monsterNames.Count + " monster name(s) saved on this PC.";
+    }
+    void ChooseDeathFolder()
+    {
+        using (var picker = new FolderBrowserDialog())
+        {
+            picker.Description = "Choose a local folder containing <monster name>\\die_*.png exported from your own client files.";
+            if (Directory.Exists(profile.deathTemplateFolder))
+                picker.SelectedPath = profile.deathTemplateFolder;
+            if (picker.ShowDialog(this) != DialogResult.OK)
+                return;
+            profile.deathTemplateFolder = picker.SelectedPath;
+            SaveProfile();
+            LoadDeathLibrary();
+            ShowDeathFolder();
+        }
+    }
+    void ShowDeathFolder()
+    {
+        if (deathFolderSummary == null)
+            return;
+        int count = deathLibrary == null ? 0 : deathLibrary.Count;
+        deathFolderSummary.Text = count == 0 ? "No local death frames loaded." : count + " local frame(s) loaded.";
+    }
+    void LoadDeathLibrary()
+    {
+        if (deathLibrary != null)
+            deathLibrary.Dispose();
+        deathLibrary = DeathAnimationLibrary.Load(profile.deathTemplateFolder, profile.monsterNames);
+        ShowDeathFolder();
     }
     static string NormalizeLabel(string text)
     {
@@ -387,13 +458,34 @@ internal sealed class Ledger : Form
         var area = profile.regions["Monster scan area"];
         var lines = await global::Capture.ReadWords(frame, new Rectangle(area[0], area[1], area[2], area[3]), engine);
         var sightings = new List<object>();
+        var usedTracks = new HashSet<int>();
+        DateTime now = DateTime.UtcNow;
         foreach (var name in profile.monsterNames)
         {
             string wanted = NormalizeLabel(name);
             var matches = lines.Where(line => NormalizeLabel(line.Text).Contains(wanted)).ToList();
             foreach (var match in matches)
-                sightings.Add(new { name, x = match.Bounds.X + match.Bounds.Width / 2,
+            {
+                var prior = targetTracks.Values
+                    .Where(t => !t.KillCounted && !usedTracks.Contains(t.Id) &&
+                                string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase) &&
+                                (now - t.LastSeenUtc).TotalSeconds <= 3)
+                    .Select(t => new { track = t,
+                                       distance = Math.Abs((t.Nameplate.Left + t.Nameplate.Width / 2) -
+                                                           (match.Bounds.Left + match.Bounds.Width / 2)) +
+                                                   Math.Abs(t.Nameplate.Top - match.Bounds.Top) })
+                    .Where(x => x.distance <= 180)
+                    .OrderBy(x => x.distance)
+                    .FirstOrDefault();
+                MonsterTrack track = prior == null ? new MonsterTrack { Id = nextTrackId++, Name = name } : prior.track;
+                track.Nameplate = match.Bounds;
+                track.LastSeenUtc = track.MatchedUtc = now;
+                if (prior == null)
+                    targetTracks[track.Id] = track;
+                usedTracks.Add(track.Id);
+                sightings.Add(new { name, id = track.Id, x = match.Bounds.X + match.Bounds.Width / 2,
                                     y = match.Bounds.Y + match.Bounds.Height / 2, text = match.Text });
+            }
             int count = matches.Count;
             var mostRecent = matches.OrderByDescending(line => line.Bounds.Bottom).FirstOrDefault();
             string position = mostRecent == null ? "" : mostRecent.Bounds.X + ", " + mostRecent.Bounds.Y;
@@ -414,6 +506,10 @@ internal sealed class Ledger : Form
                 }
             }
         }
+        foreach (int id in targetTracks.Where(pair => (now - pair.Value.LastSeenUtc).TotalSeconds > 5)
+                                       .Select(pair => pair.Key).ToList())
+            targetTracks.Remove(id);
+        ShowDeathFolder();
         return sightings;
     }
     void ShowRegions()
@@ -427,6 +523,10 @@ internal sealed class Ledger : Form
         windows.Enabled = refresh.Enabled = findGame.Enabled = remove.Enabled = select.Enabled = start.Enabled =
             scan.Enabled = inspect.Enabled = monsterSelect.Enabled = monsterSave.Enabled = !running && !busy;
         monsterNames.Enabled = !running && !busy;
+        if (lootFeedButton != null)
+            lootFeedButton.Enabled = !running && !busy;
+        if (deathFolderButton != null)
+            deathFolderButton.Enabled = !running && !busy;
         stop.Enabled = running;
     }
     void Start()
@@ -441,14 +541,23 @@ internal sealed class Ledger : Form
         if (profile.monsterNames.Count > 0 && !profile.regions.ContainsKey("Monster scan area"))
             throw new Exception("Select a monster scan area before tracking monster names.");
         SaveProfile();
+        LoadDeathLibrary();
         target = Selected();
+        targetTracks.Clear();
+        nextTrackId = 1;
+        previousLootLines.Clear();
+        killCount = itemDropCount = 0;
         file = Path.Combine(Data.Root, "session-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" +
                                            Guid.NewGuid().ToString("N").Substring(0, 8) + ".jsonl");
-        Data.Append(file, new { type = "start", utc = DateTime.UtcNow.ToString("o"), schema = 2,
-                                regions = profile.regions, monsterNames = profile.monsterNames });
+        Data.Append(file, new { type = "start", utc = DateTime.UtcNow.ToString("o"), schema = 3,
+                                regions = profile.regions, monsterNames = profile.monsterNames,
+                                deathTemplateFolder = profile.deathTemplateFolder });
         metrics.Clear();
         foreach (string k in new[] { "EXP", "EXP %", "Mesos", "HP potions", "MP potions" })
             metrics[k] = new Metric();
+        resources.Clear();
+        resources["HP"] = new ResourceMetric();
+        resources["MP"] = new ResourceMetric();
         seconds = 0;
         map = stage = level = pendingMap = pendingLevel = "";
         Break();
@@ -456,14 +565,20 @@ internal sealed class Ledger : Form
         generation++;
         EnabledState();
         timer.Start();
+        if (deathLibrary != null && deathLibrary.Count > 0)
+            visionTimer.Start();
         status.Text = "Tracking when the selected game is in front.";
         totals.Text = "Waiting for confirmed readings.";
+        ShowDeathFolder();
     }
     void Break()
     {
         previousTick = -1;
         foreach (var m in metrics.Values)
             m.Break();
+        foreach (var r in resources.Values)
+            r.Break();
+        targetTracks.Clear();
         pendingLevel = pendingMap = "";
     }
     void Stop()
@@ -471,8 +586,12 @@ internal sealed class Ledger : Form
         running = false;
         generation++;
         timer.Stop();
+        visionTimer.Stop();
         EnabledState();
-        Data.Append(file, new { type = "stop", utc = DateTime.UtcNow.ToString("o") });
+        if (metrics.Count > 0)
+            Data.Append(file, CurrentSnapshot(new Dictionary<string, string>()));
+        Data.Append(file, new { type = "stop", utc = DateTime.UtcNow.ToString("o"), kills = killCount,
+                                itemDrops = itemDropCount });
         status.Text = "Stopped. Session saved on this PC.";
         LoadHistory();
     }
@@ -485,6 +604,135 @@ internal sealed class Ledger : Form
     {
         if (f.Width != profile.width || f.Height != profile.height)
             throw new Exception("Window size changed. Stop and select regions for this size.");
+    }
+    void AddEvent(LedgerEvent item)
+    {
+        if (item == null)
+            return;
+        var row = new ListViewItem(new[] { item.type ?? "", item.name ?? "", item.map ?? "", item.utc ?? "",
+                                          item.detail ?? "" });
+        if (item.confidence != null)
+            row.SubItems[4].Text += " (" + item.confidence + ")";
+        events.Items.Insert(0, row);
+        while (events.Items.Count > 1000)
+            events.Items.RemoveAt(events.Items.Count - 1);
+        if (!string.IsNullOrEmpty(file))
+            Data.Append(file, new { type = item.type, name = item.name, map = item.map, utc = item.utc,
+                                    detail = item.detail, confidence = item.confidence, x = item.x, y = item.y });
+    }
+    void ReadLootFeed(Dictionary<string, string> raw)
+    {
+        string text;
+        if (!raw.TryGetValue("Loot feed", out text))
+        {
+            previousLootLines.Clear();
+            return;
+        }
+        var parsed = LootParser.Parse(text);
+        var current = parsed.GroupBy(x => x.text, StringComparer.OrdinalIgnoreCase)
+                            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
+        foreach (var group in parsed.GroupBy(x => x.text, StringComparer.OrdinalIgnoreCase))
+        {
+            int oldCount;
+            previousLootLines.TryGetValue(group.Key, out oldCount);
+            foreach (var line in group.Skip(oldCount))
+            {
+                if (line.type == "Item pickup")
+                    itemDropCount++;
+                AddEvent(new LedgerEvent { type = line.type, name = line.text, map = map,
+                                           utc = DateTime.UtcNow.ToString("o"),
+                                           detail = "OCR from selected loot-message area",
+                                           confidence = "text" });
+            }
+        }
+        previousLootLines = current;
+    }
+    Reading CurrentSnapshot(Dictionary<string, string> raw)
+    {
+        return new Reading { utc = DateTime.UtcNow.ToString("o"), map = map, stage = stage, seconds = seconds,
+                             expGain = metrics["EXP"].Gain, percentGain = metrics["EXP %"].Gain,
+                             percentNow = metrics["EXP %"].Last, mesosGain = metrics["Mesos"].Gain,
+                             mesosSpent = metrics["Mesos"].Spent,
+                             mesosNet = metrics["Mesos"].Gain - metrics["Mesos"].Spent,
+                             hpUsed = metrics["HP potions"].Spent, mpUsed = metrics["MP potions"].Spent,
+                             hpLost = resources["HP"].Lost, hpRestored = resources["HP"].Restored,
+                             mpSpent = resources["MP"].Lost, mpRestored = resources["MP"].Restored,
+                             kills = killCount, itemDrops = itemDropCount, raw = raw };
+    }
+    async Task VisionTick()
+    {
+        if (!running || visionBusy || deathLibrary == null || deathLibrary.Count == 0 || targetTracks.Count == 0)
+            return;
+        if (global::Capture.GetForegroundWindow() != target.Handle)
+            return;
+        DateTime now = DateTime.UtcNow;
+        var candidates = targetTracks.Values.Where(t => !t.KillCounted && (now - t.LastSeenUtc).TotalSeconds <= 2.5)
+                                           .Select(t => new MonsterTrack { Id = t.Id, Name = t.Name,
+                                                                           Nameplate = t.Nameplate,
+                                                                           LastSeenUtc = t.LastSeenUtc,
+                                                                           KillCounted = t.KillCounted })
+                                           .ToList();
+        if (candidates.Count == 0)
+            return;
+        visionBusy = true;
+        int g = generation;
+        try
+        {
+            ScreenPixels pixels = await Task.Run(() =>
+            {
+                using (var image = global::Capture.Frame(target))
+                {
+                    CheckSize(image);
+                    return new ScreenPixels(image);
+                }
+            });
+            var matches = await Task.Run(() =>
+            {
+                var found = new List<Tuple<int, string, double, int, int>>();
+                foreach (var track in candidates)
+                {
+                    double confidence;
+                    Point hit;
+                    if (deathLibrary.TryMatch(pixels, track, out confidence, out hit))
+                        found.Add(Tuple.Create(track.Id, track.Name, confidence, hit.X, hit.Y));
+                }
+                return found;
+            });
+            if (g != generation || !running || global::Capture.GetForegroundWindow() != target.Handle)
+                return;
+            var claimedAreas = new List<Tuple<string, int, int>>();
+            foreach (var match in matches.OrderByDescending(m => m.Item3))
+            {
+                MonsterTrack track;
+                if (!targetTracks.TryGetValue(match.Item1, out track) || track.KillCounted)
+                    continue;
+                bool duplicate = claimedAreas.Any(area =>
+                    string.Equals(area.Item1, match.Item2, StringComparison.OrdinalIgnoreCase) &&
+                    Math.Abs(area.Item2 - match.Item4) <= 55 && Math.Abs(area.Item3 - match.Item5) <= 70);
+                if (duplicate)
+                {
+                    track.KillCounted = true;
+                    continue;
+                }
+                claimedAreas.Add(Tuple.Create(match.Item2, match.Item4, match.Item5));
+                track.KillCounted = true;
+                killCount++;
+                AddEvent(new LedgerEvent { type = "Visual kill", name = match.Item2, map = map,
+                                           utc = DateTime.UtcNow.ToString("o"),
+                                           detail = "Local death-frame match near the last nameplate",
+                                           confidence = (100 * match.Item3).ToString("N0") + "%",
+                                           x = match.Item4, y = match.Item5 });
+            }
+            ShowDeathFolder();
+        }
+        catch
+        {
+            // Visual matching is optional; an unavailable frame should not interrupt HUD tracking.
+        }
+        finally
+        {
+            visionBusy = false;
+        }
     }
     async Task Tick()
     {
@@ -562,17 +810,11 @@ internal sealed class Ledger : Form
                     }
                     kv.Value.Update(s, false);
                 }
-            var r = new Reading { utc = DateTime.UtcNow.ToString("o"),
-                                  map = map,
-                                  stage = stage,
-                                  seconds = seconds,
-                                  expGain = metrics["EXP"].Gain,
-                                  percentGain = metrics["EXP %"].Gain,
-                                  percentNow = metrics["EXP %"].Last,
-                                  mesosNet = metrics["Mesos"].Gain - metrics["Mesos"].Spent,
-                                  hpUsed = metrics["HP potions"].Spent,
-                                  mpUsed = metrics["MP potions"].Spent,
-                                  raw = raw };
+            foreach (var kv in resources)
+                if (raw.TryGetValue(kv.Key, out s))
+                    kv.Value.Update(s, false);
+            ReadLootFeed(raw);
+            var r = CurrentSnapshot(raw);
             Data.Append(file, r);
             status.Text = "Tracking " + target.Title + "  |  " + Path.GetFileName(file);
             var parts = new List<string>();
@@ -580,11 +822,14 @@ internal sealed class Ledger : Form
                 parts.Add(string.Format("EXP +{0:N0}  ({1:N0}/hour)", r.expGain,
                                         seconds > 0 ? r.expGain * 3600 / seconds : 0));
             if (metrics["Mesos"].Last.HasValue)
-                parts.Add(string.Format("Net mesos {0:N0}", r.mesosNet));
+                parts.Add(string.Format("Mesos +{0:N0} / spent {1:N0} (net {2:N0})",
+                                        r.mesosGain, r.mesosSpent, r.mesosNet));
             if (metrics["HP potions"].Last.HasValue)
-                parts.Add("HP potions used " + r.hpUsed);
+                parts.Add(string.Format("HP -{0:N0} / +{1:N0}; pots {2:N0}", r.hpLost, r.hpRestored, r.hpUsed));
             if (metrics["MP potions"].Last.HasValue)
-                parts.Add("MP potions used " + r.mpUsed);
+                parts.Add(string.Format("MP -{0:N0} / +{1:N0}; pots {2:N0}", r.mpSpent, r.mpRestored, r.mpUsed));
+            if (profile.monsterNames.Count > 0)
+                parts.Add(string.Format("Kills {0} | item pickup notices {1}", r.kills, r.itemDrops));
             totals.Text = string.Join("   •   ", parts);
             if (r.percentNow.HasValue && seconds > 0)
             {
@@ -594,6 +839,7 @@ internal sealed class Ledger : Form
                     totals.Text +=
                         string.Format("   •   ETA {0:N0} min", (100 - r.percentNow.Value / 100.0) * 60 / rate);
             }
+            ShowDeathFolder();
         }
         catch (Exception ex)
         {
@@ -650,6 +896,7 @@ internal sealed class Ledger : Form
         shops.Items.Clear();
         visits.Items.Clear();
         quests.Items.Clear();
+        events.Items.Clear();
         foreach (var path in Directory.GetFiles(Data.Root, "session-*.jsonl").OrderByDescending(p => p))
         {
             Reading last = null;
@@ -658,6 +905,19 @@ internal sealed class Ledger : Form
             string lastStage = "";
             foreach (var line in File.ReadLines(path))
             {
+                if (line.Contains("\"type\":\"Visual kill\"") || line.Contains("\"type\":\"Item pickup\"") ||
+                    line.Contains("\"type\":\"Meso pickup\""))
+                {
+                    try
+                    {
+                        var item = Data.Json.Deserialize<LedgerEvent>(line);
+                        AddHistoryEvent(item);
+                    }
+                    catch (ArgumentException)
+                    {
+                    }
+                    continue;
+                }
                 if (!line.Contains("\"expGain\""))
                     continue;
                 try
@@ -688,14 +948,28 @@ internal sealed class Ledger : Form
                 visits.Items.Add(new ListViewItem(
                     new[] { v.name, v.utc, (v.seconds / 60).ToString("N1"), v.exp.ToString("N0"),
                             (v.seconds > 0 ? 3600 * v.exp / v.seconds : 0).ToString("N0"), v.peak.ToString("N0"),
-                            v.mesos.ToString(), v.hp.ToString(), v.mp.ToString() }));
+                            v.mesosGain.ToString("N0"), v.mesosSpent.ToString("N0"),
+                            (v.mesosGain - v.mesosSpent).ToString("N0"), v.hp.ToString(), v.mp.ToString(),
+                            v.hpLost.ToString("N0"), v.hpRestored.ToString("N0"), v.mpSpent.ToString("N0"),
+                            v.mpRestored.ToString("N0"), v.kills.ToString(), v.drops.ToString() }));
             if (last != null)
                 history.Items.Add(new ListViewItem(
                     new[] { Path.GetFileName(path), (last.seconds / 60).ToString("N1"), last.expGain.ToString("N0"),
                             (last.seconds > 0 ? last.expGain * 3600 / last.seconds : 0).ToString("N0"),
-                            last.mesosNet.ToString("N0"), last.hpUsed.ToString(), last.mpUsed.ToString() }));
+                            last.mesosGain.ToString("N0"), last.mesosSpent.ToString("N0"),
+                            last.mesosNet.ToString("N0"), last.hpLost.ToString("N0"), last.hpUsed.ToString(),
+                            last.mpSpent.ToString("N0"), last.mpUsed.ToString(), last.kills.ToString(),
+                            last.itemDrops.ToString() }));
         }
         LoadMarket();
+    }
+    void AddHistoryEvent(LedgerEvent item)
+    {
+        if (item == null)
+            return;
+        events.Items.Add(new ListViewItem(new[] { item.type ?? "", item.name ?? "", item.map ?? "", item.utc ?? "",
+                                                 (item.detail ?? "") +
+                                                     (item.confidence == null ? "" : " (" + item.confidence + ")") }));
     }
     void LoadMarket()
     {
